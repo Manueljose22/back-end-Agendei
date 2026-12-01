@@ -64,7 +64,7 @@ export class DoctorAvailabilityService {
             throw new AppError("Médico ou hospital indisponível.", 409);
         }
         const schedule = doctor.DoctorSchedule;
-        if (!schedule || !schedule.isActive) return { availabilities: [], exceptions: [] };
+        if (!schedule || !schedule.isActive) return { availabilities: [], exceptions: [], bookedPeriods: [] };
 
         const start = from ? dateOnly(from) : todayInLuanda();
         const end = to ? dateOnly(to) : new Date(start.getTime() + schedule.bookingWindowDays * 86400000);
@@ -191,8 +191,36 @@ export class DoctorAvailabilityService {
                 ] },
             orderBy: [{ date: "asc" }, { hourStart: "asc" }]
         });
+        const appointments = await prismaClient.appointment.findMany({
+            where: { doctorId, bookingDate: { gte: start, lte: end }, status: { not: "Cancelado" } },
+            select: { bookingDate: true, bookingHour: true, bookingEnd: true, durationMinutes: true, serviceId: true }
+        });
+
+        const legacyServiceIds = [...new Set(
+            appointments.filter(item => !item.bookingEnd && !item.durationMinutes).map(item => item.serviceId)
+        )];
+        const legacyServices = legacyServiceIds.length
+            ? await prismaClient.doctor_Service.findMany({
+                where: { doctorId, serviceId: { in: legacyServiceIds } },
+                select: { serviceId: true, durationMinutes: true }
+            })
+            : [];
+        const legacyDurationByService = new Map(legacyServices.map(item => [item.serviceId, item.durationMinutes]));
+
+        const bookedPeriods = appointments.map(item => {
+            const [hour, minuteValue] = item.bookingHour.split(":").map(Number);
+            const startMinute = hour * 60 + minuteValue;
+            const endMinute = item.bookingEnd
+                ? (() => {
+                    const [endHour, endMinuteValue] = item.bookingEnd!.split(":").map(Number);
+                    return endHour * 60 + endMinuteValue;
+                })()
+                : startMinute + (item.durationMinutes ?? legacyDurationByService.get(item.serviceId) ?? 45);
+            return { date: item.bookingDate.toISOString().slice(0, 10), startMinute, endMinute };
+        });
+
         const exceptions = schedule.exceptions.filter(item => item.date >= start && item.date <= end);
-        return { availabilities, exceptions };
+        return { availabilities, exceptions, bookedPeriods };
     }
 
     async addException(doctorId: string, actor: Actor, input: ExceptionInput) {
